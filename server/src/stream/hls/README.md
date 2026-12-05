@@ -39,3 +39,28 @@ The offset never starts video before the previous video ended.
 `MeasureAudioEncoderLeadTask` measures the lead once per `hls` session with a
 short ffmpeg probe, started when the session starts. A failed probe, or copied
 audio, uses a lead of zero.
+
+## Listing segments at playback speed
+
+An `hls` session runs one ffmpeg per program and keeps 30 to 60 seconds of
+output ahead of the clock (`HlsSession.runLoop`). Within a program a segment
+appears every `hlsTime` seconds, but at a boundary the old program's last
+segments arrive together when its ffmpeg flushes, and then nothing appears
+while the next ffmpeg starts and fills its first segment at realtime speed.
+Loudnorm adds its 3 s lookahead to that wait. Captures showed 6.3 to 7.4 s
+without a new segment at each video start and 8 to 10 s at a card start.
+
+Players join three segments behind the newest listed segment. When every
+produced segment is listed at once, a player's position depends on where the
+transcode was when it joined, and the transcode lead that the run loop keeps
+never reaches it. The concat wrapper that HDHomeRun clients such as Plex read
+is one of those players.
+
+`HlsSegmentReleaser` lists segments from a credit that refills at one second
+of content per second, capped at three segments. A new session lists its
+first three segments as soon as they exist, so startup is unchanged. After
+that the listed edge advances at playback speed, and the transcode lead
+absorbs the gaps between programs. When the transcode falls behind, the
+credit is unspent and segments are listed as soon as they appear, as before.
+The releaser only decides how far the served playlist reaches. Segment files,
+numbering, discontinuities and pruning are unchanged.
