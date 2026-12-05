@@ -164,6 +164,58 @@ describe('HlsPlaylistMutator', () => {
   });
 
   describe('trimPlaylist', () => {
+    describe('with a releaser', () => {
+      const start = dayjs('2024-10-18T14:00:00.000-0400');
+      // Four segments, a program boundary, then two more.
+      const lines = [
+        ...createPlaylist(4),
+        '#EXT-X-DISCONTINUITY',
+        ...createPlaylist(2, 4).slice(4),
+      ];
+      const releaseThrough = (n: number | undefined) => ({
+        release: () =>
+          n === undefined
+            ? undefined
+            : `/stream/channels/test-channel/hls/data${String(n).padStart(6, '0')}.ts`,
+      });
+
+      it('leaves out segments the releaser has not let through', () => {
+        const result = mutator.trimPlaylist(start, undefined, lines, {
+          ...defaultOpts,
+          releaser: releaseThrough(2),
+        });
+
+        expect(result.segmentCount).toBe(3);
+        expect(result.playlist).toContain('data000002.ts');
+        expect(result.playlist).not.toContain('data000003.ts');
+      });
+
+      it('holds a program boundary back until the segment after it is released', () => {
+        const before = mutator.trimPlaylist(start, undefined, lines, {
+          ...defaultOpts,
+          releaser: releaseThrough(3),
+        });
+        const after = mutator.trimPlaylist(start, undefined, lines, {
+          ...defaultOpts,
+          releaser: releaseThrough(4),
+        });
+
+        expect(before.playlist).not.toContain('#EXT-X-DISCONTINUITY\n');
+        expect(after.playlist).toMatch(
+          /data000003\.ts\n#EXT-X-DISCONTINUITY\n#EXTINF/,
+        );
+      });
+
+      it('lists no segments before the releaser lets one through', () => {
+        const result = mutator.trimPlaylist(start, undefined, lines, {
+          ...defaultOpts,
+          releaser: releaseThrough(undefined),
+        });
+
+        expect(result.segmentCount).toBe(0);
+      });
+    });
+
     it('should trim playlist with before_date filter', () => {
       const lines = createPlaylist(15);
       const start = dayjs('2024-10-18T14:00:00.000-0400');

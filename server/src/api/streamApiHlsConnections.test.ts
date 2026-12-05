@@ -297,6 +297,12 @@ describe('streamApi HLS playlist window with a stalled viewer', () => {
       lines.join('\n'),
     );
 
+    // The session lists segments no faster than they play, so let 4 minutes
+    // pass after it first sees them.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    expect((await session.trimPlaylist()).isSuccess()).toBe(true);
+    vi.advanceTimersByTime(240_000);
+
     app = await buildApp({
       getHlsSession: vi.fn(() => session),
       getHlsSlowerSession: vi.fn(() => undefined),
@@ -309,6 +315,7 @@ describe('streamApi HLS playlist window with a stalled viewer', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await app.close();
     dir.removeCallback();
   });

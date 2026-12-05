@@ -15,12 +15,16 @@ import {
 } from 'lodash-es';
 import { basename } from 'node:path';
 import { SegmentNameRegex } from './BaseHlsSession.ts';
+import type { HlsSegmentReleaser } from './HlsSegmentReleaser.ts';
 
 type MutateOptions = {
   maxSegmentsToKeep: number;
   endWithDiscontinuity: boolean;
   targetDuration: number;
   previousDiscontinuitySequence?: number;
+  // Decides how far the playlist may extend. Segments after the one it
+  // returns are left out until it releases them.
+  releaser?: Pick<HlsSegmentReleaser, 'release'>;
 };
 
 type FilterBeforeDate = {
@@ -81,11 +85,15 @@ export class HlsPlaylistMutator {
     playlistLines: string[],
     opts: MutateOptions,
   ): TrimPlaylistResult {
-    const items = this.parsePlaylist(
+    let items = this.parsePlaylist(
       start,
       playlistLines,
       opts.endWithDiscontinuity,
     );
+
+    if (opts.releaser) {
+      items = releasedItems(items, opts.releaser);
+    }
 
     const generateResult = this.generatePlaylist(
       items,
@@ -144,7 +152,9 @@ export class HlsPlaylistMutator {
 
       // EXTINF
       const duration = parseFloat(trimEnd(line.trim(), ',').split(':')[1]!);
-      items.push(new PlaylistSegment(currentTime, line, playlistLines[i + 2]!));
+      items.push(
+        new PlaylistSegment(currentTime, line, playlistLines[i + 2]!, duration),
+      );
 
       currentTime = currentTime.add(duration, 'seconds');
       i += 3;
@@ -395,6 +405,29 @@ export class HlsPlaylistMutator {
   }
 }
 
+// Drops everything after the newest segment the releaser lets through.
+function releasedItems(
+  items: PlaylistLine[],
+  releaser: Pick<HlsSegmentReleaser, 'release'>,
+): PlaylistLine[] {
+  const segments = items.filter(
+    (item): item is PlaylistSegment => item.type === 'segment',
+  );
+  const released = releaser.release(
+    segments.map((segment) => ({
+      id: segment.line,
+      duration: segment.duration,
+    })),
+  );
+  const end =
+    released === undefined
+      ? -1
+      : items.findIndex(
+          (item) => item.type === 'segment' && item.line === released,
+        );
+  return items.slice(0, end + 1);
+}
+
 class PlaylistSegment {
   public readonly type = 'segment' as const;
 
@@ -402,6 +435,7 @@ class PlaylistSegment {
     public startTime: Dayjs,
     public extInf: string,
     public line: string,
+    public duration: number,
   ) {}
 
   get startSequence() {
