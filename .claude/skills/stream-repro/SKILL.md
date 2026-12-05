@@ -39,6 +39,11 @@ node .claude/skills/stream-repro/scripts/repro.mjs [options]
 | `--reanalyze DIR` | | Re-score an existing capture without booting a server |
 | `--flex-first MS` | | `synthetic` only. Put an offline (flex) gap of MS milliseconds before the clips |
 | `--ffmpeg-setting KEY=VALUE` | | Override one field of the server's ffmpeg settings before streaming. Repeatable. Values parse as JSON when they can, so `true` and `3` are not strings |
+| `--transcode-setting KEY=VALUE` | | Override one field of the channel's transcode config, such as `audioLoudnormConfig={"i":-16,"lra":20,"tp":-1.5}`. Repeatable, parsed like `--ffmpeg-setting` |
+| `--poll-ms MS` | `1000` | HLS only. How often the capture polls the playlist. `capturePieces[].fetchedAtMs` is only this precise, so use 250 or less for cadence checks |
+| `--reader-join S` | `60` | HLS only. When the simulated live reader joins, in seconds into the capture (see "Segment cadence") |
+| `--ts-viewer S` | | HLS modes only. S seconds into the capture, also read the channel's MPEG-TS stream (`/stream/channels/<id>.ts`, the concat wrapper HDHomeRun clients such as Plex read) and play it against the clock |
+| `--ts-preroll S` | `2` | With `--ts-viewer`, how much video the simulated viewer buffers before it starts playing |
 | `--resolution WxH` | | Set the output resolution of the channel's transcode config, such as `1280x720` |
 | `--hwaccel MODE` | | Set the hardware acceleration of the channel's transcode config: `none`, `cuda`, `vaapi`, `qsv`, or `videotoolbox` |
 | `--vaapi-device PATH` | | With `--hwaccel vaapi` or `qsv`, the render node to use, such as `/dev/dri/renderD128` |
@@ -229,6 +234,25 @@ container and its data directory are not touched.
 | `hls_session_restarted` | The HLS session died mid-capture. The reason is in `tunarr.log` near that time. |
 | `rewind_target_missing` | The `--rewind` target was already pruned. Expected when N reaches past the retained window. |
 | `playlist_lists_missing_segment` | A playlist after the rewind listed segments that 404. The playlist points at files pruning deleted. |
+
+## Segment cadence
+
+HLS captures also get `report.cadence`, built from when each segment first appeared in the playlist:
+
+- `programStarts`: the waits before the first segment of each program (a segment after `#EXT-X-DISCONTINUITY`),
+  with every value in `gapsMs`. `withinPrograms` summarizes the rest.
+- `reader`: a simulated player that joins `--reader-join` seconds in, starts three segments from the end of
+  the playlist, and plays each segment for its EXTINF. Each segment it needed before it appeared is a stall.
+
+`--ts-viewer` adds `report.tsViewer`, which plays the received MPEG-TS against the clock the same way: it
+starts once `--ts-preroll` seconds of video arrived and records every frame that arrived after it was due.
+Capture long enough to cross many program boundaries, and set `--poll-ms 250`.
+
+| Finding | What it means |
+|---|---|
+| `segment_gap` | No new segment appeared for longer than one segment plus the poll interval. `atDiscontinuity` says whether it was a program start. |
+| `reader_stall` | The simulated HLS reader needed a segment that was not listed yet. |
+| `viewer_stall` | The `--ts-viewer` stream delivered a frame after the viewer needed it. |
 
 `--rewind` tests playlist trimming and pruning. Pruning runs at most every 30 s, so capture long enough
 for it to fire, such as `--seconds 120`. The rewind client uses the capture client's IP, so the server

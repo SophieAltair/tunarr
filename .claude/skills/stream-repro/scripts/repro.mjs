@@ -33,6 +33,11 @@ const { values: opt } = parseArgs({
     reanalyze: { type: 'string' },
     'flex-first': { type: 'string' },
     'ffmpeg-setting': { type: 'string', multiple: true, default: [] },
+    'transcode-setting': { type: 'string', multiple: true, default: [] },
+    'poll-ms': { type: 'string', default: '1000' },
+    'reader-join': { type: 'string', default: '60' },
+    'ts-viewer': { type: 'string' },
+    'ts-preroll': { type: 'string', default: '2' },
     resolution: { type: 'string' },
     hwaccel: { type: 'string' },
     'vaapi-device': { type: 'string' },
@@ -473,9 +478,27 @@ async function buildSyntheticChannel(base, clipsDir) {
   };
 }
 
-// Applies --resolution, --hwaccel, and --vaapi-device to the channel's transcode config.
+// Parses repeatable KEY=VALUE options. Values parse as JSON when they can
+// (true, 3, {"i":-16}), and as plain strings otherwise.
+function keyValueOptions(name) {
+  const parsed = {};
+  for (const kv of opt[name]) {
+    const eq = kv.indexOf('=');
+    if (eq < 1) throw new Error(`--${name} needs key=value, got ${kv}`);
+    const raw = kv.slice(eq + 1);
+    try {
+      parsed[kv.slice(0, eq)] = JSON.parse(raw);
+    } catch {
+      parsed[kv.slice(0, eq)] = raw;
+    }
+  }
+  return parsed;
+}
+
+// Applies --resolution, --hwaccel, --vaapi-device, and --transcode-setting to
+// the channel's transcode config.
 async function applyTranscodeConfig(base, transcodeConfigId) {
-  const patch = {};
+  const patch = keyValueOptions('transcode-setting');
   if (resolution) patch.resolution = resolution;
   if (opt.hwaccel !== undefined) patch.hardwareAccelerationMode = opt.hwaccel;
   if (opt['vaapi-device'] !== undefined) patch.vaapiDevice = opt['vaapi-device'];
@@ -488,22 +511,9 @@ async function applyTranscodeConfig(base, transcodeConfigId) {
   return patch;
 }
 
-// Values parse as JSON when they can (true, 3, "x"), and as plain strings otherwise.
 async function applyFfmpegSettings(base) {
   if (opt['ffmpeg-setting'].length === 0) return undefined;
-  const overrides = {};
-  for (const kv of opt['ffmpeg-setting']) {
-    const eq = kv.indexOf('=');
-    if (eq < 1) throw new Error(`--ffmpeg-setting needs key=value, got ${kv}`);
-    const raw = kv.slice(eq + 1);
-    let value;
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      value = raw;
-    }
-    overrides[kv.slice(0, eq)] = value;
-  }
+  const overrides = keyValueOptions('ffmpeg-setting');
   const current = await api(base, 'GET', '/api/ffmpeg-settings');
   await api(base, 'PUT', '/api/ffmpeg-settings', { ...current, ...overrides });
 
@@ -686,21 +696,106 @@ async function applySchedule(base, channel, specFile) {
 
 // ---------- capture ----------
 
-async function captureTs(base, channelId) {
-  const file = path.join(out, 'capture.ts');
+// Reads the continuous MPEG-TS stream, as an HDHomeRun client such as Plex
+// does. `chunks` records when each byte range arrived, for viewerTimeline().
+async function captureTs(base, channelId, { name = 'capture.ts', streamMode = 'mpegts', forSeconds = seconds } = {}) {
+  const file = path.join(out, name);
   const ctl = new AbortController();
   const t0 = Date.now();
-  const res = await fetch(`${base}/stream/channels/${channelId}.ts?streamMode=mpegts`, { signal: ctl.signal });
+  const res = await fetch(`${base}/stream/channels/${channelId}.ts?streamMode=${streamMode}`, { signal: ctl.signal });
   if (!res.ok) throw new Error(`.ts stream -> ${res.status}`);
   const fh = fs.openSync(file, 'w');
-  setTimeout(() => ctl.abort(), seconds * 1000);
+  setTimeout(() => ctl.abort(), forSeconds * 1000);
+  const chunks = [];
+  let bytes = 0;
   try {
-    for await (const chunk of res.body) fs.writeSync(fh, chunk);
+    for await (const chunk of res.body) {
+      fs.writeSync(fh, chunk);
+      bytes += chunk.length;
+      chunks.push({ atMs: Date.now() - t0, endByte: bytes });
+    }
   } catch (e) {
     if (e.name !== 'AbortError') throw e;
   }
   fs.closeSync(fh);
-  return { t0, pieces: [{ file, discontinuityBefore: false }] };
+  return { t0, chunks, pieces: [{ file, discontinuityBefore: false }] };
+}
+
+// Joins the channel's MPEG-TS stream partway through an HLS capture, the way
+// a Plex viewer tunes in to a session that is already running.
+async function tsViewer(base, channelId, t0) {
+  const joinS = Number(opt['ts-viewer']);
+  if (!(joinS >= 0)) throw new Error('--ts-viewer takes seconds into the capture');
+  await sleep(Math.max(0, t0 + joinS * 1000 - Date.now()));
+  const cap = await captureTs(base, channelId, { name: 'viewer.ts', streamMode: opt.mode, forSeconds: Math.max(10, seconds - joinS) });
+  return { joinedAtCaptureMs: cap.t0 - t0, ...viewerTimeline(cap.pieces[0].file, cap.chunks) };
+}
+
+// Plays the received stream against the clock. The player starts once
+// --ts-preroll seconds of video have arrived and then needs each frame at its
+// timestamp. A frame that arrives after it is needed stalls playback until it
+// does, and playback resumes from there. Timestamps are unwrapped across
+// backward jumps, so a program boundary that resets them does not count.
+function viewerTimeline(file, chunks) {
+  if (chunks.length === 0) return { stalls: [], note: 'no bytes received' };
+  const probe = JSON.parse(
+    execFileSync(opt.ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=dts_time,pos', '-of', 'json', file], {
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+    }),
+  );
+  const arrivedAt = (pos) => {
+    let lo = 0;
+    let hi = chunks.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (chunks[mid].endByte > pos) hi = mid;
+      else lo = mid + 1;
+    }
+    return chunks[lo].atMs;
+  };
+  const frames = [];
+  let offset = 0;
+  let prev;
+  for (const pk of probe.packets) {
+    const dts = parseFloat(pk.dts_time);
+    const pos = Number(pk.pos);
+    if (Number.isNaN(dts) || Number.isNaN(pos)) continue;
+    if (prev !== undefined && dts + offset < prev - 1) offset = prev - dts;
+    prev = dts + offset;
+    frames.push({ contentMs: prev * 1000, atMs: arrivedAt(pos) });
+  }
+  if (frames.length < 2) return { stalls: [], note: 'too few video packets' };
+  const prerollMs = Number(opt['ts-preroll']) * 1000;
+  const first = frames[0].contentMs;
+  const startIdx = frames.findIndex((f) => f.contentMs - first >= prerollMs);
+  if (startIdx < 0) return { stalls: [], note: 'never buffered the preroll' };
+  // clock maps content time to wall time; it moves later on every stall.
+  let shift = frames[startIdx].atMs - (frames[startIdx].contentMs - first) - first;
+  const stalls = [];
+  for (const f of frames) {
+    const neededAt = f.contentMs + shift;
+    if (f.atMs > neededAt) {
+      stalls.push({ atContentMs: Math.round(f.contentMs - first), stallMs: Math.round(f.atMs - neededAt) });
+      shift += f.atMs - neededAt;
+    }
+  }
+  // Arrival time minus content time, once per content second. A rising run
+  // means the stream arrived slower than it plays.
+  const lagMs = [];
+  for (const f of frames) {
+    const second = Math.floor((f.contentMs - first) / 1000);
+    if (lagMs.length <= second) lagMs.push(Math.round(f.atMs - (f.contentMs - first)));
+  }
+  return {
+    prerollMs,
+    lagMs,
+    playbackStartedAtMs: frames[startIdx].atMs,
+    contentMs: Math.round(frames.at(-1).contentMs - first),
+    stallCount: stalls.length,
+    stallMsTotal: stalls.reduce((a, x) => a + x.stallMs, 0),
+    stalls,
+  };
 }
 
 function hlsListUrl(base, channelId) {
@@ -775,6 +870,10 @@ async function rewindHls(base, channelId, seen) {
 }
 
 async function captureHls(base, channelId, onTick) {
+  // fetchedAtMs is only as precise as this interval, so cadence checks want it
+  // well under the segment length.
+  const pollMs = Number(opt['poll-ms']);
+  if (!(pollMs > 0)) throw new Error('--poll-ms takes a positive number of milliseconds');
   const t0 = Date.now();
   await until(
     'hls session',
@@ -820,7 +919,7 @@ async function captureHls(base, channelId, onTick) {
         }
       }
     }
-    await sleep(1000);
+    await sleep(pollMs);
   }
   return { t0, pieces, sessionRestarts, seen };
 }
@@ -915,7 +1014,84 @@ function analyze(pieces) {
       findings.push({ kind: 'av_start_offset', file: pc.file, offsetMs: pc.avStartOffsetMs });
     }
   }
-  return { perPiece, findings };
+  const cadence = segmentCadence(pieces);
+  if (cadence) findings.push(...cadence.findings);
+  return { perPiece, findings, ...(cadence ? { cadence: cadence.summary } : {}) };
+}
+
+const percentile = (xs, q) => {
+  if (xs.length === 0) return null;
+  const sorted = [...xs].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+};
+
+// Times between new segments appearing in the playlist, split into program
+// starts (the segment follows a discontinuity) and the rest. Live HLS players
+// sit a few segments behind the newest one, so a wait much longer than one
+// segment at every program start drains their buffer.
+//
+// The reader simulation is such a player. It joins --reader-join seconds into
+// the capture, starts three segments from the end of what is listed, and
+// plays each segment for its EXTINF duration. A segment that has not appeared
+// by the time the reader needs it is a stall.
+function segmentCadence(pieces) {
+  const timed = pieces.filter((p) => p.fetchedAtMs !== undefined && p.extinf > 0);
+  if (timed.length < 2) return;
+  const targetMs = Math.max(...timed.map((p) => p.extinf)) * 1000;
+  const toleranceMs = Math.max(Number(opt['poll-ms']), 500);
+  const boundary = [];
+  const within = [];
+  const findings = [];
+  for (let i = 1; i < timed.length; i++) {
+    const gapMs = timed[i].fetchedAtMs - timed[i - 1].fetchedAtMs;
+    (timed[i].discontinuityBefore ? boundary : within).push(gapMs);
+    if (gapMs > targetMs + toleranceMs) {
+      findings.push({
+        kind: 'segment_gap',
+        file: path.basename(timed[i].file),
+        gapMs,
+        atDiscontinuity: timed[i].discontinuityBefore,
+        atCaptureMs: timed[i].fetchedAtMs,
+      });
+    }
+  }
+
+  const joinMs = Number(opt['reader-join']) * 1000;
+  const joinIdx = timed.findIndex((p) => p.fetchedAtMs >= joinMs);
+  let reader = null;
+  if (joinIdx >= 0) {
+    // Everything already listed at the join is available; start 3 from its end.
+    const startIdx = Math.max(0, joinIdx - 3);
+    let clock = timed[joinIdx].fetchedAtMs;
+    const stalls = [];
+    for (let i = startIdx; i < timed.length; i++) {
+      if (timed[i].fetchedAtMs > clock) {
+        stalls.push({ file: path.basename(timed[i].file), stallMs: timed[i].fetchedAtMs - clock, atDiscontinuity: timed[i].discontinuityBefore });
+        clock = timed[i].fetchedAtMs;
+      }
+      clock += timed[i].extinf * 1000;
+    }
+    reader = {
+      joinedAtCaptureMs: timed[joinIdx].fetchedAtMs,
+      segmentsPlayed: timed.length - startIdx,
+      stallCount: stalls.length,
+      stallMsTotal: stalls.reduce((a, s) => a + s.stallMs, 0),
+      stalls,
+    };
+    for (const s of stalls) findings.push({ kind: 'reader_stall', ...s });
+  }
+
+  const stats = (xs) => ({ count: xs.length, maxMs: xs.length ? Math.max(...xs) : null, p50Ms: percentile(xs, 0.5), p90Ms: percentile(xs, 0.9) });
+  return {
+    summary: {
+      pollMs: Number(opt['poll-ms']),
+      targetDurationMs: targetMs,
+      programStarts: { ...stats(boundary), gapsMs: boundary },
+      withinPrograms: stats(within),
+      reader,
+    },
+    findings,
+  };
 }
 
 function ffmpegCommands() {
@@ -1015,7 +1191,16 @@ try {
       }
     };
   }
+  let viewerRun;
+  if (opt['ts-viewer'] !== undefined) {
+    if (opt.mode === 'mpegts') throw new Error('--ts-viewer needs an HLS mode');
+    const t0 = Date.now();
+    viewerRun = tsViewer(server.base, channel.channelId, t0).catch((e) => ({ error: String(e.stack ?? e) }));
+  }
   const cap = opt.mode === 'mpegts' ? await captureTs(server.base, channel.channelId) : await captureHls(server.base, channel.channelId, onTick);
+  if (viewerRun) {
+    report.tsViewer = await viewerRun;
+  }
   if (midTruncateRun) report.midTruncate = await midTruncateRun;
   report.captureStartedAt = new Date(cap.t0).toISOString();
   report.pieces = cap.pieces.length;
@@ -1025,6 +1210,7 @@ try {
   log('analyzing');
   Object.assign(report, analyze(cap.pieces));
   for (const at of report.sessionRestarts) report.findings.push({ kind: 'hls_session_restarted', at });
+  for (const st of report.tsViewer?.stalls ?? []) report.findings.push({ kind: 'viewer_stall', ...st });
 
   if (opt.rewind !== undefined) {
     if (opt.mode === 'mpegts') throw new Error('--rewind needs an HLS mode');
