@@ -172,10 +172,12 @@ describe('HlsSession', () => {
     });
 
     afterEach(() => {
+      vi.useRealTimers();
       dir.removeCallback();
     });
 
-    test('lists only segments that pruning kept', async () => {
+    // Starts a session whose playlist holds `count` four-second segments.
+    async function sessionWithSegments(count: number) {
       const session = makeSession(dir.name);
 
       // startInternal() sets the playlist start that trimPlaylist() needs.
@@ -196,7 +198,7 @@ describe('HlsSession', () => {
         '#EXT-X-TARGETDURATION:4',
         '#EXT-X-MEDIA-SEQUENCE:0',
       ];
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < count; i++) {
         const name = `data${String(i).padStart(6, '0')}.ts`;
         lines.push(
           '#EXTINF:4.000000,',
@@ -209,7 +211,36 @@ describe('HlsSession', () => {
         path.join(workingDir, 'stream.m3u8'),
         lines.join('\n'),
       );
+      return session;
+    }
 
+    const lastListed = (playlist: string | undefined) =>
+      [...(playlist ?? '').matchAll(/data\d{6}\.ts/g)].at(-1)?.[0];
+
+    test('lists segments no faster than they play', async () => {
+      const session = await sessionWithSegments(60);
+      vi.useFakeTimers({ toFake: ['Date'] });
+
+      // The transcode is far ahead. Players start three segments from the
+      // end, so listing all 60 would leave them 12 s of buffer to cross the
+      // next program start with.
+      const first = (await session.trimPlaylist()).get()?.playlist;
+      expect(lastListed(first)).toBe('data000002.ts');
+
+      vi.advanceTimersByTime(4_000);
+      const next = (await session.trimPlaylist()).get()?.playlist;
+      expect(lastListed(next)).toBe('data000003.ts');
+    });
+
+    test('lists only segments that pruning kept', async () => {
+      const session = await sessionWithSegments(60);
+      const workingDir = session.workingDirectory;
+      vi.useFakeTimers({ toFake: ['Date'] });
+
+      // Segments are listed no faster than they play, so let the clock run
+      // past all of them.
+      await session.trimPlaylist();
+      vi.advanceTimersByTime(240_000);
       expect((await session.trimPlaylist()).get()?.sequence).toBe(40);
 
       // The prune runs in the background, so wait for it to remove everything

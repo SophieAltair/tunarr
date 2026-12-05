@@ -38,6 +38,7 @@ import type {
   HlsPlaylistFilterOptions,
 } from './HlsPlaylistMutator.js';
 import { HlsPlaylistMutator } from './HlsPlaylistMutator.js';
+import { HlsSegmentReleaser } from './HlsSegmentReleaser.js';
 import type { Cue } from './HlsSubtitlePlaylist.js';
 import {
   firstNeededCueFile,
@@ -57,6 +58,8 @@ export type HlsSlowerSessionProvider = (
   options: BaseHlsSessionOptions,
 ) => HlsSlowerSession;
 
+const ReleaseAheadSegments = 3;
+
 export interface HlsSessionOptions extends BaseHlsSessionOptions {
   streamMode: 'hls' | 'hls_direct_v2';
 }
@@ -68,6 +71,11 @@ export interface HlsSessionOptions extends BaseHlsSessionOptions {
 export class HlsSession extends BaseHlsSession<HlsSessionOptions> {
   #playlistStart?: Dayjs;
   #hlsPlaylistMutator: HlsPlaylistMutator = new HlsPlaylistMutator();
+  // Players start this many segments behind the newest one, so a new session
+  // lists that much at once and then no faster than it plays.
+  #segmentReleaser = new HlsSegmentReleaser(
+    ReleaseAheadSegments * this.getHlsOptions().hlsTime,
+  );
   #currentSession: Maybe<FfmpegTranscodeSession>;
   #lastDelete: Dayjs = dayjs().subtract(1, 'year');
   #lastSubtitleDelete: Dayjs = dayjs().subtract(1, 'year');
@@ -150,6 +158,7 @@ export class HlsSession extends BaseHlsSession<HlsSessionOptions> {
               targetDuration: this.getHlsOptions().hlsTime,
               previousDiscontinuitySequence: this.#lastDiscontinuitySequence,
               endWithDiscontinuity: false,
+              releaser: this.#segmentReleaser,
             },
           );
           this.#lastDiscontinuitySequence = trimResult.discontinuitySequence;
